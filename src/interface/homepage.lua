@@ -192,8 +192,25 @@ local function drawModal()
 
     love.graphics.setFont(Fonts.title)
     love.graphics.setColor(0.06, 0.06, 0.06)
-    love.graphics.print(modal.kind == "new" and "Novo documento" or "Renomear documento",
+    local modalTitle = modal.kind == "new" and "Novo documento"
+        or (modal.kind == "delete" and "Excluir documento" or "Renomear documento")
+    love.graphics.print(modalTitle,
         boxX + 24, boxY + 22)
+
+    if modal.kind == "delete" then
+        love.graphics.setFont(Fonts.ui)
+        love.graphics.setColor(0.35, 0.35, 0.35)
+        love.graphics.printf(
+            "Excluir \"" .. modal.document.title .. "\"? Esta ação não pode ser desfeita.",
+            boxX + 24,
+            boxY + 78,
+            boxWidth - 48,
+            "left"
+        )
+        roundedButton("Cancelar", boxX + boxWidth - 218, boxY + 150, 90, 40, false)
+        roundedButton("Excluir", boxX + boxWidth - 116, boxY + 150, 92, 40, true)
+        return
+    end
 
     love.graphics.setColor(0.96, 0.96, 0.96)
     love.graphics.rectangle("fill", boxX + 24, boxY + 78, boxWidth - 48, 44, 8, 8)
@@ -213,6 +230,13 @@ local function drawModal()
 end
 
 local function finishModal()
+    if modal.kind == "delete" then
+        Documents.remove(modal.document)
+        modal = nil
+        scrollOffset = 0
+        return nil
+    end
+
     local title = modal.value:match("^%s*(.-)%s*$")
 
     if title == "" then
@@ -354,6 +378,15 @@ function Homepage.draw()
                         isRenameHovered and 0.08 or 0.42,
                         isRenameHovered and 0.08 or 0.42)
                     love.graphics.print("Renomear", x + 18, y + cardHeight - 28)
+
+                    local isDeleteHovered = isHovered
+                        and mouseX >= x + 100 and mouseX <= x + 152
+                        and mouseY >= y + cardHeight - 38
+                        and mouseY <= y + cardHeight - 8
+                    love.graphics.setColor(isDeleteHovered and 0.75 or 0.42,
+                        isDeleteHovered and 0.12 or 0.42,
+                        isDeleteHovered and 0.12 or 0.42)
+                    love.graphics.print("Excluir", x + 100, y + cardHeight - 28)
                 end
             end
         end
@@ -451,6 +484,15 @@ function Homepage.mousepressed(x, y, button)
                 value = entries[index].document.title,
                 document = entries[index].document,
                 replaceOnInput = true
+            }
+            return nil
+        end
+
+        if x >= cardX + 100 and x <= cardX + 152
+        and y >= cardY + cardHeight - 38 and y <= cardY + cardHeight - 8 then
+            modal = {
+                kind = "delete",
+                document = entries[index].document
             }
             return nil
         end

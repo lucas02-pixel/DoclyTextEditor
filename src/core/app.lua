@@ -3,6 +3,7 @@ local Sidebar = require("src.interface.sidebar")
 local Editor = require("src.editor.editor")
 local Fonts = require("src.core.fonts")
 local Documents = require("src.editor.document_manager")
+local FileDialog = require("src.core.file_dialog")
 
 local App = {}
 
@@ -120,7 +121,7 @@ function App.update(dt)
 
     saveTimer = saveTimer + dt
 
-    if saveTimer >= 0.5 then
+    if saveTimer >= 1.5 then
         saveTimer = 0
         Documents.saveAppData()
     end
@@ -198,6 +199,37 @@ function App.textinput(text)
 end
 
 function App.keypressed(key)
+    local ctrl = love.keyboard.isDown("lctrl", "rctrl", "lgui", "rgui")
+
+    if ctrl and key == "s" then
+        local ok, err = Documents.saveAppData()
+        if not ok then
+            print("Docly: não foi possível salvar (" .. tostring(err) .. ")")
+        end
+        return
+    end
+
+    if ctrl and key == "n" then
+        closeDocument()
+        updateCursor(love.mouse.getPosition())
+        return
+    end
+
+    if ctrl and key == "o" then
+        local result, reason = FileDialog.pick("docly")
+        if result then
+            local document = Documents.openDocly(result.path)
+            if document then
+                currentDocument = document
+                updateCursor(love.mouse.getPosition())
+                return
+            end
+        elseif reason ~= "cancelled" then
+            print("Docly: não foi possível abrir o seletor")
+        end
+        return
+    end
+
     if currentDocument then
         if key == "escape" then
             if Editor.escape(currentDocument) then

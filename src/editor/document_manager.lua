@@ -1,4 +1,6 @@
 
+local Json = require("src.core.json")
+
 local Documents = {}
 
 local documents = {}
@@ -7,288 +9,6 @@ local APP_FILE = "documents.docly"
 local dirty = false
 local revision = 0
 
-local function escapeJson(value)
-    value = value:gsub("\\", "\\\\")
-    value = value:gsub('"', '\\"')
-    value = value:gsub("\b", "\\b")
-    value = value:gsub("\f", "\\f")
-    value = value:gsub("\n", "\\n")
-    value = value:gsub("\r", "\\r")
-    value = value:gsub("\t", "\\t")
-
-    return '"' .. value:gsub("[%z\1-\31]", function(char)
-        return string.format("\\u%04X", string.byte(char))
-    end) .. '"'
-end
-
-local function isArray(value)
-    local count = 0
-
-    for key in pairs(value) do
-        if type(key) ~= "number" or key % 1 ~= 0 or key < 1 then
-            return false
-        end
-
-        count = count + 1
-    end
-
-    for i = 1, count do
-        if value[i] == nil then
-            return false
-        end
-    end
-
-    return true
-end
-
-local function encodeJson(value)
-    local kind = type(value)
-
-    if kind == "nil" then
-        return "null"
-    elseif kind == "boolean" then
-        return value and "true" or "false"
-    elseif kind == "number" then
-        return tostring(value)
-    elseif kind == "string" then
-        return escapeJson(value)
-    elseif kind == "table" then
-        local parts = {}
-
-        if isArray(value) then
-            for i = 1, #value do
-                parts[#parts + 1] = encodeJson(value[i])
-            end
-
-            return "[" .. table.concat(parts, ",") .. "]"
-        end
-
-        for key, item in pairs(value) do
-            if type(key) == "string" then
-                parts[#parts + 1] =
-                    escapeJson(key) .. ":" .. encodeJson(item)
-            end
-        end
-
-        return "{" .. table.concat(parts, ",") .. "}"
-    end
-
-    return "null"
-end
-
-local function skipWhitespace(text, index)
-    while index <= #text do
-        local byte = text:byte(index)
-
-        if byte ~= 32 and byte ~= 9 and byte ~= 10 and byte ~= 13 then
-            break
-        end
-
-        index = index + 1
-    end
-
-    return index
-end
-
-local function utf8FromCodepoint(codepoint)
-    if codepoint < 0x80 then
-        return string.char(codepoint)
-    elseif codepoint < 0x800 then
-        return string.char(
-            0xC0 + math.floor(codepoint / 0x40),
-            0x80 + codepoint % 0x40
-        )
-    elseif codepoint < 0x10000 then
-        return string.char(
-            0xE0 + math.floor(codepoint / 0x1000),
-            0x80 + math.floor(codepoint / 0x40) % 0x40,
-            0x80 + codepoint % 0x40
-        )
-    end
-
-    return string.char(
-        0xF0 + math.floor(codepoint / 0x40000),
-        0x80 + math.floor(codepoint / 0x1000) % 0x40,
-        0x80 + math.floor(codepoint / 0x40) % 0x40,
-        0x80 + codepoint % 0x40
-    )
-end
-
-local function decodeJson(text)
-    local index = 1
-
-    local function parseString()
-        index = index + 1
-        local parts = {}
-
-        while index <= #text do
-            local char = text:sub(index, index)
-
-            if char == '"' then
-                index = index + 1
-                return table.concat(parts)
-            elseif char == "\\" then
-                local nextChar = text:sub(index + 1, index + 1)
-                local escapes = {
-                    b = "\b", f = "\f", n = "\n",
-                    r = "\r", t = "\t", ['"'] = '"',
-                    ["\\"] = "\\", ["/"] = "/"
-                }
-
-                if nextChar == "u" then
-                    local hex = text:sub(index + 2, index + 5)
-                    local codepoint = tonumber(hex, 16)
-
-                    if codepoint then
-                        parts[#parts + 1] = utf8FromCodepoint(codepoint)
-                    end
-
-                    index = index + 6
-                elseif escapes[nextChar] then
-                    parts[#parts + 1] = escapes[nextChar]
-                    index = index + 2
-                else
-                    return nil
-                end
-            else
-                parts[#parts + 1] = char
-                index = index + 1
-            end
-        end
-
-        return nil
-    end
-
-    local parseValue
-
-    local function parseObject()
-        index = index + 1
-        local result = {}
-
-        index = skipWhitespace(text, index)
-
-        if text:sub(index, index) == "}" then
-            index = index + 1
-            return result
-        end
-
-        while true do
-            index = skipWhitespace(text, index)
-
-            if text:sub(index, index) ~= '"' then
-                return nil
-            end
-
-            local key = parseString()
-
-            if key == nil then
-                return nil
-            end
-
-            index = skipWhitespace(text, index)
-
-            if text:sub(index, index) ~= ":" then
-                return nil
-            end
-
-            index = skipWhitespace(text, index + 1)
-            local item = parseValue()
-
-            if item == nil then
-                return nil
-            end
-
-            result[key] = item
-            index = skipWhitespace(text, index)
-
-            local separator = text:sub(index, index)
-
-            if separator == "}" then
-                index = index + 1
-                return result
-            elseif separator ~= "," then
-                return nil
-            end
-
-            index = index + 1
-        end
-    end
-
-    local function parseArray()
-        index = index + 1
-        local result = {}
-
-        index = skipWhitespace(text, index)
-
-        if text:sub(index, index) == "]" then
-            index = index + 1
-            return result
-        end
-
-        while true do
-            local item = parseValue()
-
-            if item == nil then
-                return nil
-            end
-
-            result[#result + 1] = item
-            index = skipWhitespace(text, index)
-
-            local separator = text:sub(index, index)
-
-            if separator == "]" then
-                index = index + 1
-                return result
-            elseif separator ~= "," then
-                return nil
-            end
-
-            index = index + 1
-        end
-    end
-
-    parseValue = function()
-        index = skipWhitespace(text, index)
-        local char = text:sub(index, index)
-
-        if char == '"' then
-            return parseString()
-        elseif char == "{" then
-            return parseObject()
-        elseif char == "[" then
-            return parseArray()
-        elseif text:sub(index, index + 3) == "true" then
-            index = index + 4
-            return true
-        elseif text:sub(index, index + 4) == "false" then
-            index = index + 5
-            return false
-        elseif text:sub(index, index + 3) == "null" then
-            index = index + 4
-            return nil
-        end
-
-        local number = text:match("^-?%d+%.?%d*[eE]?[+-]?%d*", index)
-
-        if number then
-            index = index + #number
-            return tonumber(number)
-        end
-
-        return nil
-    end
-
-    index = skipWhitespace(text, index)
-    local result = parseValue()
-    index = skipWhitespace(text, index)
-
-    if result == nil or index <= #text then
-        return nil
-    end
-
-    return result
-end
 
 local function plainDocument(document)
     local copy = {
@@ -345,7 +65,7 @@ local function restoreImageObjects(page)
         if obj.type == "image" and obj.imageData then
             local ok, bytes = pcall(love.data.decode, "string", "base64", obj.imageData)
 
-            if ok and bytes then
+            if ok and bytes and #bytes <= 25 * 1024 * 1024 then
                 local fileOk, fileData = pcall(
                     love.filesystem.newFileData,
                     bytes,
@@ -356,6 +76,10 @@ local function restoreImageObjects(page)
                     local imageOk, image = pcall(love.image.newImageData, fileData)
 
                     if imageOk then
+                        local iw, ih = image:getDimensions()
+                        if iw > 4096 or ih > 4096 then
+                            return
+                        end
                         local finalOk, loaded = pcall(love.graphics.newImage, image)
 
                         if finalOk then
@@ -369,6 +93,13 @@ local function restoreImageObjects(page)
     end
 end
 
+local function utf8Length(text)
+    local ok, length = pcall(function()
+        return require("utf8").len(text)
+    end)
+    return ok and length or #text
+end
+
 local function restoreDocument(saved)
     if type(saved) ~= "table" or type(saved.pages) ~= "table"
     or #saved.pages == 0 then
@@ -378,13 +109,38 @@ local function restoreDocument(saved)
     local document = {
         id = saved.id or nextId,
         title = saved.title or "Documento sem título",
-        pages = saved.pages,
+        pages = {},
         currentPage = math.max(1, math.min(saved.currentPage or 1, #saved.pages))
     }
 
     nextId = math.max(nextId, tonumber(document.id) or 0)
 
-    for _, page in ipairs(document.pages) do
+    for _, savedPage in ipairs(saved.pages) do
+        if type(savedPage) ~= "table" then
+            return nil
+        end
+
+        local content = type(savedPage.content) == "string" and savedPage.content or ""
+        local page = {
+            content = content,
+            cursor = math.max(1, tonumber(savedPage.cursor) or 1),
+            anchor = tonumber(savedPage.anchor),
+            sizes = type(savedPage.sizes) == "table" and savedPage.sizes or {},
+            marks = type(savedPage.marks) == "table" and savedPage.marks or {},
+            drawings = type(savedPage.drawings) == "table" and savedPage.drawings or nil,
+            objects = type(savedPage.objects) == "table" and savedPage.objects or nil,
+            typeSize = tonumber(savedPage.typeSize),
+            typeMark = savedPage.typeMark
+        }
+
+        if type(page.typeMark) ~= "boolean" and type(page.typeMark) ~= "number" then
+            page.typeMark = nil
+        end
+
+        local length = utf8Length(content)
+        page.cursor = math.max(1, math.min(page.cursor, length + 1))
+
+        document.pages[#document.pages + 1] = page
         restoreImageObjects(page)
     end
 
@@ -399,7 +155,7 @@ local function getSaveText()
         state[#state + 1] = plainDocument(document)
     end
 
-    return encodeJson({
+    return Json.encode({
         format = "docly",
         version = 1,
         documents = state
@@ -448,6 +204,17 @@ function Documents.rename(document, title)
     return true
 end
 
+function Documents.remove(document)
+    for i, other in ipairs(documents) do
+        if other == document then
+            table.remove(documents, i)
+            Documents.markDirty()
+            return true
+        end
+    end
+    return false
+end
+
 function Documents.getCurrentPage(document)
     return document.pages[document.currentPage]
 end
@@ -476,7 +243,26 @@ function Documents.saveAppData()
         return true
     end
 
-    local ok, err = love.filesystem.write(APP_FILE, getSaveText())
+    local text = getSaveText()
+    local tempFile = APP_FILE .. ".tmp"
+    local ok, err = love.filesystem.write(tempFile, text)
+
+    if not ok then
+        return false, err
+    end
+
+    local backupFile = APP_FILE .. ".backup"
+
+    if love.filesystem.getInfo(APP_FILE) then
+        local oldOk, oldText = pcall(love.filesystem.read, APP_FILE)
+        if oldOk and oldText then
+            love.filesystem.write(backupFile, oldText)
+        end
+    end
+
+    love.filesystem.remove(APP_FILE)
+    ok, err = love.filesystem.write(APP_FILE, text)
+    love.filesystem.remove(tempFile)
 
     if ok then
         dirty = false
@@ -496,7 +282,7 @@ function Documents.loadAppData()
         return
     end
 
-    local decodeOk, state = pcall(decodeJson, text)
+    local decodeOk, state = pcall(Json.decode, text)
 
     if not decodeOk or type(state) ~= "table" or state.format ~= "docly"
     or type(state.documents) ~= "table" then
@@ -534,7 +320,7 @@ function Documents.exportDocly(document, path)
         return false
     end
 
-    local text = encodeJson({
+    local text = Json.encode({
         format = "docly",
         version = 1,
         documents = { plainDocument(document) }
@@ -601,7 +387,7 @@ function Documents.openDocly(path)
     local text = handle:read("*a")
     handle:close()
 
-    local decodeOk, state = pcall(decodeJson, text)
+    local decodeOk, state = pcall(Json.decode, text)
 
     if not decodeOk or type(state) ~= "table" or state.format ~= "docly" then
         return nil, "invalid"

@@ -6,6 +6,9 @@ local TextEdit = require("src.editor.text_edit")
 local Fonts = require("src.core.fonts")
 local Draw = require("src.tools.draw")
 local FileDialog = require("src.core.file_dialog")
+local ObjectGeometry = require("src.editor.object_geometry")
+local TextController = require("src.editor.text_controller")
+local EditorRenderer = require("src.editor.editor_renderer")
 local utf8 = require("utf8")
 
 -- Layout da página -----------------------------------------------------
@@ -49,6 +52,8 @@ local HIGHLIGHTS = {
 }
 
 local IMAGE_EXTENSIONS = { png = true, jpg = true, jpeg = true, bmp = true, tga = true }
+local MAX_IMAGE_BYTES = 25 * 1024 * 1024
+local MAX_IMAGE_DIMENSION = 4096
 
 -- Estado ---------------------------------------------------------------
 
@@ -77,6 +82,48 @@ local toolReset = false
 local lastTool = nil
 local message = nil         -- aviso temporário na barra de opções
 local lastClick = { time = 0, x = 0, y = 0 }
+local undoStack = {}
+
+local function pushUndo(target, document)
+    if not target then
+        return
+    end
+
+    TextEdit.ensure(target)
+    undoStack[#undoStack + 1] = {
+        target = target,
+        snapshot = TextEdit.snapshot(target),
+        document = document,
+        pageCount = document and #document.pages or nil,
+        currentPage = document and document.currentPage or nil
+    }
+
+    if #undoStack > 100 then
+        table.remove(undoStack, 1)
+    end
+end
+
+local function undoText()
+    local entry = undoStack[#undoStack]
+
+    if not entry then
+        return false
+    end
+
+    table.remove(undoStack)
+    TextEdit.restore(entry.target, entry.snapshot)
+
+    if entry.document and entry.pageCount
+    and #entry.document.pages > entry.pageCount then
+        while #entry.document.pages > entry.pageCount do
+            table.remove(entry.document.pages)
+        end
+        entry.document.currentPage = entry.currentPage or 1
+    end
+
+    Documents.markDirty()
+    return true
+end
 
 local function showMessage(text)
     message = { text = text, expires = love.timer.getTime() + 6 }
@@ -134,7 +181,7 @@ local function typingAllowed(activeTool)
 end
 
 local function isBox(target)
-    return target.type == "textbox"
+    return ObjectGeometry.isBox(target)
 end
 
 -- Origem e largura do texto de um alvo (página ou caixa de texto)
@@ -157,35 +204,11 @@ end
 -- Objetos da página ----------------------------------------------------
 
 local function objectBounds(obj)
-    if isBox(obj) then
-        local _, _, height = TextLayout.get(obj, obj.w - boxPadding * 2)
-
-        return obj.x, obj.y, obj.w, math.max(height, 30) + boxPadding * 2
-    end
-
-    return obj.x, obj.y, obj.w, obj.h
+    return ObjectGeometry.bounds(obj)
 end
 
 local function hitObject(page, px, py)
-    local objects = page.objects
-
-    if not objects then
-        return nil
-    end
-
-    local tolerance = 4
-
-    for i = #objects, 1, -1 do
-        local obj = objects[i]
-        local x, y, w, h = objectBounds(obj)
-
-        if px >= x - tolerance and px <= x + w + tolerance
-        and py >= y - tolerance and py <= y + h + tolerance then
-            return obj
-        end
-    end
-
-    return nil
+    return ObjectGeometry.hitObject(page, px, py)
 end
 
 -- Alças de redimensionar: cantos primeiro, depois os lados.
@@ -198,63 +221,17 @@ local HANDLE_CURSORS = {
 }
 
 local function getHandles(obj)
-    if obj.type == "attachment" then
-        return {}
-    end
-
-    local x, y, w, h = objectBounds(obj)
-
-    local points = {
-        nw = { x, y },
-        ne = { x + w, y },
-        sw = { x, y + h },
-        se = { x + w, y + h },
-        n = { x + w / 2, y },
-        s = { x + w / 2, y + h },
-        w = { x, y + h / 2 },
-        e = { x + w, y + h / 2 }
-    }
-
-    -- Caixa de texto só muda de largura (a altura segue o texto)
-    local order = { "nw", "ne", "sw", "se", "n", "s", "w", "e" }
-
-    if isBox(obj) then
-        order = { "w", "e" }
-    end
-
-    local handles = {}
-
-    for _, id in ipairs(order) do
-        handles[#handles + 1] = { id = id, x = points[id][1], y = points[id][2] }
-    end
-
-    return handles
+    return ObjectGeometry.handles(obj)
 end
 
 -- Qual alça está sob o ponto (px, py), se houver
 local function handleAt(obj, px, py)
-    if not obj then
-        return nil
-    end
-
-    for _, handle in ipairs(getHandles(obj)) do
-        local dx = px - handle.x
-        local dy = py - handle.y
-
-        if dx * dx + dy * dy <= handleRadius * handleRadius then
-            return handle.id
-        end
-    end
-
-    return nil
+    return ObjectGeometry.handleAt(obj, px, py)
 end
 
 -- Dentro da caixa de texto (fora da borda de arrastar)?
 local function isInsideBoxText(box, px, py)
-    local x, y, w, h = objectBounds(box)
-
-    return px >= x + boxPadding and px <= x + w - boxPadding
-        and py >= y + boxPadding and py <= y + h - boxPadding
+    return ObjectGeometry.isInsideBoxText(box, px, py)
 end
 
 local function removeObject(page, obj)
@@ -476,399 +453,6 @@ local function hitBar(document, activeTool, mx, my)
     return nil
 end
 
--- Desenho --------------------------------------------------------------
-
-local function drawSelection(lines, a, b, originX, originY)
-    love.graphics.setColor(0.25, 0.5, 1, 0.28)
-
-    for i, line in ipairs(lines) do
-        local first = line.startIndex
-        local n = #line.characters
-        local last = first + n - 1
-
-        local s = math.max(a, first)
-        local e = math.min(b - 1, last)
-
-        local x1, x2
-
-        if s <= e then
-            x1 = line.xs[s - first + 1]
-            x2 = line.xs[e - first + 2]
-        end
-
-        -- Quebra de linha (\n) dentro da seleção
-        if i < #lines and line.hardBreak
-        and a <= last + 1 and b - 1 >= last + 1 then
-            x1 = x1 or line.xs[n + 1]
-            x2 = line.xs[n + 1] + 6
-        end
-
-        if x1 then
-            love.graphics.rectangle(
-                "fill",
-                originX + x1,
-                originY + line.y + 2,
-                x2 - x1,
-                line.height - 4
-            )
-        end
-    end
-end
-
--- Texto de uma página ou de uma caixa de texto
-local function drawTextBlock(target, originX, originY, width, caret, placeholder)
-    local lines = TextLayout.get(target, width)
-
-    -- Marca-texto
-    for _, line in ipairs(lines) do
-        for _, run in ipairs(line.runs) do
-            if run.hl then
-                local color = HIGHLIGHTS[run.hl] or HIGHLIGHTS[1]
-
-                love.graphics.setColor(color[1], color[2], color[3], color[4])
-
-                love.graphics.rectangle(
-                    "fill",
-                    originX + run.x,
-                    originY + line.y + 2,
-                    run.width,
-                    line.height - 4,
-                    3,
-                    3
-                )
-            end
-        end
-    end
-
-    -- Seleção
-    local a, b = nil, nil
-
-    if caret then
-        a, b = TextEdit.selection(target)
-    end
-
-    if a then
-        drawSelection(lines, a, b, originX, originY)
-    end
-
-    -- Texto
-    if target.content == "" then
-        if placeholder then
-            love.graphics.setFont(Fonts.ui)
-            love.graphics.setColor(0.65, 0.65, 0.65)
-            love.graphics.print(placeholder, originX, originY)
-        end
-    else
-        love.graphics.setColor(0.05, 0.05, 0.05)
-
-        for _, line in ipairs(lines) do
-            local textY = originY + line.y + line.pad
-
-            for _, run in ipairs(line.runs) do
-                love.graphics.setFont(run.font)
-
-                love.graphics.print(
-                    run.text,
-                    originX + run.x,
-                    textY + line.ascent - run.font:getBaseline()
-                )
-            end
-        end
-    end
-
-    -- Cursor (escondido quando há seleção)
-    if caret and not a then
-        local cursor = TextEdit.cursor(target)
-        local line = lines[TextLayout.findLine(lines, cursor)]
-
-        local cursorX = originX + line.xs[cursor - line.startIndex + 1]
-        local cursorY = originY + line.y + line.pad
-
-        love.graphics.setColor(0.05, 0.05, 0.05)
-        love.graphics.setLineWidth(2)
-
-        love.graphics.line(
-            cursorX,
-            cursorY,
-            cursorX,
-            cursorY + line.ascent + line.descent
-        )
-    end
-end
-
-local function drawShape(obj, sx, sy)
-    local color = PALETTE[obj.color] or PALETTE[1]
-    local w, h = obj.w, obj.h
-
-    love.graphics.setLineWidth(3)
-    love.graphics.setLineStyle("smooth")
-
-    if obj.kind == "rect" then
-        if obj.fill then
-            love.graphics.setColor(color[1], color[2], color[3], 0.25)
-            love.graphics.rectangle("fill", sx, sy, w, h, 4, 4)
-        end
-
-        love.graphics.setColor(color[1], color[2], color[3])
-        love.graphics.rectangle("line", sx, sy, w, h, 4, 4)
-
-    elseif obj.kind == "ellipse" then
-        if w > 0 and h > 0 then
-            if obj.fill then
-                love.graphics.setColor(color[1], color[2], color[3], 0.25)
-                love.graphics.ellipse("fill", sx + w / 2, sy + h / 2, w / 2, h / 2)
-            end
-
-            love.graphics.setColor(color[1], color[2], color[3])
-            love.graphics.ellipse("line", sx + w / 2, sy + h / 2, w / 2, h / 2)
-        end
-
-    else
-        love.graphics.setColor(color[1], color[2], color[3])
-
-        if obj.flip then
-            love.graphics.line(sx, sy + h, sx + w, sy)
-        else
-            love.graphics.line(sx, sy, sx + w, sy + h)
-        end
-    end
-end
-
-local function drawAttachment(obj, sx, sy)
-    love.graphics.setColor(0.97, 0.97, 0.97)
-    love.graphics.rectangle("fill", sx, sy, obj.w, obj.h, 10, 10)
-
-    love.graphics.setColor(0.85, 0.85, 0.85)
-    love.graphics.setLineWidth(1)
-    love.graphics.rectangle("line", sx, sy, obj.w, obj.h, 10, 10)
-
-    -- Ícone de documento
-    love.graphics.setColor(0.25, 0.25, 0.25)
-    love.graphics.setLineWidth(2)
-    love.graphics.rectangle("line", sx + 14, sy + 11, 18, 26, 3, 3)
-    love.graphics.line(sx + 18, sy + 19, sx + 28, sy + 19)
-    love.graphics.line(sx + 18, sy + 25, sx + 28, sy + 25)
-    love.graphics.line(sx + 18, sy + 31, sx + 28, sy + 31)
-
-    love.graphics.setFont(Fonts.small)
-    love.graphics.setColor(0.08, 0.08, 0.08)
-    love.graphics.print(obj.label, sx + 44, sy + 8)
-
-    love.graphics.setColor(0.5, 0.5, 0.5)
-    love.graphics.print(obj.sizeText, sx + 44, sy + 27)
-end
-
-local function drawObjects(page, x, isCurrent, activeTool)
-    if not page.objects then
-        return
-    end
-
-    local chrome = isCurrent
-        and not animation.active
-        and (activeTool == nil or activeTool == "text")
-
-    local canType = isCurrent
-        and not animation.active
-        and typingAllowed(activeTool)
-
-    for _, obj in ipairs(page.objects) do
-        local bx, by, bw, bh = objectBounds(obj)
-        local sx, sy = x + bx, pageY + by
-
-        if obj.type == "image" then
-            if obj.image then
-                love.graphics.setColor(1, 1, 1)
-
-                love.graphics.draw(
-                    obj.image,
-                    sx,
-                    sy,
-                    0,
-                    obj.w / obj.image:getWidth(),
-                    obj.h / obj.image:getHeight()
-                )
-            else
-                love.graphics.setColor(0.94, 0.94, 0.94)
-                love.graphics.rectangle("fill", sx, sy, obj.w, obj.h, 6, 6)
-                love.graphics.setColor(0.5, 0.2, 0.2)
-                love.graphics.printf(
-                    "Imagem indisponível",
-                    sx + 8,
-                    sy + 8,
-                    math.max(1, obj.w - 16),
-                    "center"
-                )
-            end
-
-        elseif obj.type == "shape" then
-            drawShape(obj, sx, sy)
-
-        elseif obj.type == "attachment" then
-            drawAttachment(obj, sx, sy)
-
-        elseif obj.type == "textbox" then
-            love.graphics.setColor(1, 1, 1, 0.92)
-            love.graphics.rectangle("fill", sx, sy, bw, bh, 6, 6)
-
-            local isFocused = canType and focus == obj
-
-            drawTextBlock(
-                obj,
-                sx + boxPadding,
-                sy + boxPadding,
-                bw - boxPadding * 2,
-                isFocused,
-                isFocused and "Digite aqui" or nil
-            )
-        end
-
-        if chrome and obj == selected then
-            love.graphics.setColor(0.25, 0.5, 1)
-            love.graphics.setLineWidth(1.5)
-            love.graphics.rectangle("line", sx, sy, bw, bh)
-
-            for _, handle in ipairs(getHandles(obj)) do
-                local hx = x + handle.x
-                local hy = pageY + handle.y
-
-                love.graphics.setColor(1, 1, 1)
-                love.graphics.rectangle("fill", hx - 4.5, hy - 4.5, 9, 9)
-
-                love.graphics.setColor(0.25, 0.5, 1)
-                love.graphics.setLineWidth(1.5)
-                love.graphics.rectangle("line", hx - 4.5, hy - 4.5, 9, 9)
-            end
-        end
-    end
-end
-
-local function drawPage(page, x, isCurrent, showContent, activeTool)
-    love.graphics.setColor(1, 1, 1)
-
-    love.graphics.rectangle(
-        "fill",
-        x,
-        pageY,
-        pageWidth,
-        getPageHeight(),
-        8,
-        8
-    )
-
-    if not showContent then
-        return
-    end
-
-    Draw.drawStrokes(page, x, pageY)
-
-    local caret = isCurrent
-        and not animation.active
-        and typingAllowed(activeTool)
-        and focus == nil
-
-    drawTextBlock(
-        page,
-        x + textPaddingX,
-        pageY + textPaddingTop,
-        textWidth,
-        caret,
-        "Comece a escrever..."
-    )
-
-    drawObjects(page, x, isCurrent, activeTool)
-end
-
--- Os ícones são desenhados com linhas (a fonte padrão
--- do LÖVE não tem os glifos ‹ › ←)
-local function drawCircleButton(button, enabled)
-    local x, y = button.x, button.y
-
-    if enabled then
-        love.graphics.setColor(1, 1, 1)
-    else
-        love.graphics.setColor(0.90, 0.90, 0.90)
-    end
-
-    love.graphics.circle("fill", x, y, buttonRadius)
-
-    local tone = enabled and 0.08 or 0.55
-
-    love.graphics.setColor(tone, tone, tone)
-    love.graphics.setLineWidth(2.5)
-    love.graphics.setLineStyle("smooth")
-
-    if button.id == "prev" then
-        love.graphics.line(x + 3, y - 7, x - 4, y, x + 3, y + 7)
-    elseif button.id == "next" then
-        love.graphics.line(x - 3, y - 7, x + 4, y, x - 3, y + 7)
-    else
-        love.graphics.line(x - 8, y, x + 8, y)
-        love.graphics.line(x, y - 8, x, y + 8)
-    end
-end
-
-local function drawBar(document, activeTool)
-    local font = Fonts.small
-
-    love.graphics.setFont(font)
-
-    for _, item in ipairs(buildBar(document, activeTool)) do
-        if item.kind == "swatch" then
-            local cx = item.x + item.w / 2
-            local cy = item.y + item.h / 2
-
-            love.graphics.setColor(
-                item.color[1], item.color[2], item.color[3]
-            )
-            love.graphics.circle("fill", cx, cy, 9)
-
-            if item.active then
-                love.graphics.setColor(0.1, 0.1, 0.1)
-                love.graphics.setLineWidth(2)
-                love.graphics.circle("line", cx, cy, 12)
-            end
-
-        elseif item.kind == "label" then
-            local tone = item.dark and 0.08 or 0.4
-
-            love.graphics.setColor(tone, tone, tone)
-
-            love.graphics.printf(
-                item.label,
-                item.x,
-                item.y + (item.h - font:getHeight()) / 2,
-                item.w,
-                "center"
-            )
-
-        else
-            if item.active and item.id == "mark" then
-                local color = HIGHLIGHTS[highlightColor]
-
-                love.graphics.setColor(color[1], color[2], color[3])
-            elseif item.active then
-                love.graphics.setColor(0.82, 0.88, 1)
-            else
-                love.graphics.setColor(1, 1, 1)
-            end
-
-            love.graphics.rectangle(
-                "fill", item.x, item.y, item.w, item.h, 8, 8
-            )
-
-            love.graphics.setColor(0.08, 0.08, 0.08)
-
-            love.graphics.printf(
-                item.label,
-                item.x,
-                item.y + (item.h - font:getHeight()) / 2,
-                item.w,
-                "center"
-            )
-        end
-    end
-end
-
 -- Navegação ------------------------------------------------------------
 
 local function startNavigation(document, direction)
@@ -883,6 +467,7 @@ local function startNavigation(document, direction)
     dragging = nil
 
     document.currentPage = newIndex
+    Documents.markDirty()
     animation.offset = direction * (pageWidth + gap)
     animation.active = true
 end
@@ -900,58 +485,25 @@ end
 -- Edição de texto ------------------------------------------------------
 
 local function posToCursor(target, x, y)
-    local lines = layoutOf(target)
     local originX, originY = geometry(target)
-    local relativeY = y - originY
-    local index = #lines
+    local _, _, width = geometry(target)
 
-    for i, line in ipairs(lines) do
-        if relativeY < line.y + line.height then
-            index = i
-            break
-        end
-    end
-
-    return TextLayout.cursorFromX(lines[index], x - originX)
+    return TextController.cursorAt(
+        target,
+        x,
+        y,
+        originX,
+        originY,
+        width
+    )
 end
 
 local function isWordCharacter(character)
-    return character ~= nil
-        and character ~= " "
-        and character ~= "\n"
-        and character ~= "\t"
+    return TextController.isWordCharacter(character)
 end
 
 local function selectWord(target, position)
-    local _, characters = layoutOf(target)
-
-    local c = position
-
-    if not isWordCharacter(characters[c])
-    and isWordCharacter(characters[c - 1]) then
-        c = c - 1
-    end
-
-    if not isWordCharacter(characters[c]) then
-        target.cursor = position
-        target.anchor = nil
-        return
-    end
-
-    local first = c
-
-    while first > 1 and isWordCharacter(characters[first - 1]) do
-        first = first - 1
-    end
-
-    local last = c
-
-    while isWordCharacter(characters[last]) do
-        last = last + 1
-    end
-
-    target.anchor = first
-    target.cursor = last
+    TextController.selectWord(target, position)
 end
 
 local function resetTypingStyle(target)
@@ -1026,6 +578,7 @@ local function insertTyped(document, text)
 end
 
 local function deleteRange(target, from, to)
+    pushUndo(target, document)
     target.cursor = TextEdit.replace(target, from, to, "")
     target.anchor = nil
     resetTypingStyle(target)
@@ -1044,6 +597,7 @@ end
 local function paste(document)
     local ctx = getContext(document)
     local target = ctx.target
+    pushUndo(target, document)
 
     local text = love.system.getClipboardText() or ""
 
@@ -1092,6 +646,7 @@ local function applyFormat(document, id)
     local target = ctx.target
 
     TextEdit.ensure(target)
+    pushUndo(target)
 
     local a, b = TextEdit.selection(target)
 
@@ -1112,6 +667,8 @@ local function applyFormat(document, id)
                 -- Se o texto maior não cabe, desfaz
                 if height > ctx.maxHeight then
                     TextEdit.restore(target, snapshot)
+                else
+                    Documents.markDirty()
                 end
             end
         else
@@ -1145,6 +702,8 @@ local function applyFormat(document, id)
                 target.typeMark = highlightColor
             end
         end
+
+        Documents.markDirty()
     end
 end
 
@@ -1182,6 +741,7 @@ local function applyBar(id, document)
 
         if selected and selected.type == "shape" then
             selected.color = shapeColor
+            Documents.markDirty()
         end
 
     elseif kind == "hl" then
@@ -1192,6 +752,7 @@ local function applyBar(id, document)
 
     elseif id == "clear" then
         Documents.getCurrentPage(document).drawings = nil
+        Documents.markDirty()
 
     elseif kind == "kind" then
         shapeKind = value
@@ -1200,6 +761,7 @@ local function applyBar(id, document)
         if selected and selected.type == "shape" then
             selected.fill = not selected.fill
             shapeFill = selected.fill
+            Documents.markDirty()
         else
             shapeFill = not shapeFill
         end
@@ -1211,21 +773,24 @@ end
 
 -- Posiciona o cursor / começa uma seleção de texto no alvo
 local function pointText(target, mx, my, isDouble)
-    TextEdit.ensure(target)
+    local originX, originY = geometry(target)
+    local _, _, width = geometry(target)
 
-    local position = posToCursor(target, mx, my)
+    local result = TextController.pointAt(
+        target,
+        mx,
+        my,
+        originX,
+        originY,
+        width,
+        isDouble,
+        shiftDown()
+    )
 
-    if isDouble then
-        selectWord(target, position)
+    if result == "word" then
         selecting = nil
         lastClick.time = 0
-    elseif shiftDown() then
-        target.anchor = target.anchor or TextEdit.cursor(target)
-        target.cursor = position
-        selecting = target
     else
-        target.cursor = position
-        target.anchor = position
         selecting = target
     end
 
@@ -1340,6 +905,10 @@ end
 
 -- Cria uma imagem na folha a partir dos bytes do arquivo
 local function addImage(document, bytes, name)
+    if not bytes or #bytes == 0 or #bytes > MAX_IMAGE_BYTES then
+        return false
+    end
+
     local ok, image = pcall(function()
         local fileData = love.filesystem.newFileData(bytes, name)
 
@@ -1354,6 +923,11 @@ local function addImage(document, bytes, name)
     page.objects = page.objects or {}
 
     local iw, ih = image:getDimensions()
+
+    if iw > MAX_IMAGE_DIMENSION or ih > MAX_IMAGE_DIMENSION then
+        return false
+    end
+
     local pageHeight = getPageHeight()
 
     local scale = math.min(
@@ -1503,6 +1077,7 @@ function Editor.reset()
     toolReset = false
     lastTool = nil
     message = nil
+    undoStack = {}
 end
 
 -- Esc: primeiro tira a seleção; só depois sai do documento
@@ -1631,7 +1206,7 @@ function Editor.draw(document, activeTool)
 
     -- Barra de opções
     if not animation.active then
-        drawBar(document, activeTool)
+        EditorRenderer.drawBar(buildBar(document, activeTool))
     end
 
     -- Área das páginas
@@ -1653,7 +1228,19 @@ function Editor.draw(document, activeTool)
             local isCurrent = i == current
             local showContent = isCurrent or animation.active
 
-            drawPage(page, x, isCurrent, showContent, activeTool)
+            EditorRenderer.drawPage(page, x, isCurrent, showContent, activeTool, {
+                pageY = pageY,
+                pageWidth = pageWidth,
+                textPaddingX = textPaddingX,
+                textPaddingTop = textPaddingTop,
+                textWidth = textWidth,
+                boxPadding = boxPadding,
+                pageHeight = getPageHeight,
+                animationActive = animation.active,
+                typingAllowed = typingAllowed,
+                focus = focus,
+                selected = selected
+            })
         end
     end
 
@@ -1669,7 +1256,7 @@ function Editor.draw(document, activeTool)
             enabled = current < #document.pages
         end
 
-        drawCircleButton(button, enabled)
+        EditorRenderer.drawCircleButton(button, enabled)
     end
 
     -- Indicador de página
@@ -2083,6 +1670,7 @@ function Editor.textinput(text, document, activeTool)
     end
 
     updateLayout()
+    pushUndo(getContext(document).target, document)
     insertTyped(document, text)
     Documents.markDirty()
 end
@@ -2120,7 +1708,10 @@ function Editor.keypressed(key, document, activeTool)
 
     -- Atalhos com Ctrl
     if ctrlDown() then
-        if key == "a" then
+        if key == "z" then
+            undoText()
+
+        elseif key == "a" then
             target.anchor = 1
             target.cursor = count + 1
             resetTypingStyle(target)
@@ -2221,6 +1812,7 @@ function Editor.keypressed(key, document, activeTool)
         moveTo(line.startIndex + TextLayout.maxOffset(line))
 
     elseif key == "return" or key == "kpenter" then
+        pushUndo(target, document)
         insertTyped(document, "\n")
     end
 end

@@ -229,7 +229,10 @@ function TextLayout.cursorFromX(line, relativeX)
         end
     end
 
-    return line.startIndex + math.min(offset, TextLayout.maxOffset(line))
+    -- O limite não deve ser aplicado aqui. Em uma quebra automatica,
+    -- o fim da linha é a posicao inicial da proxima linha. Em uma linha
+    -- com quebra dura, esta posicao corresponde ao fim do texto daquela linha.
+    return line.startIndex + offset
 end
 
 return TextLayout

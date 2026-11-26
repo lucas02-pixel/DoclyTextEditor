@@ -39,22 +39,27 @@ Docly é um editor de documentos com páginas em formato de folha, texto format�
 │   ├── core/
 │   │   ├── app.lua         # Coordenador geral e distribuição de eventos
 │   │   ├── fonts.lua       # Carregamento e cache das fontes
-│   │   └── file_dialog.lua # Seletores nativos de arquivo por sistema operacional
+│   │   ├── file_dialog.lua # Seletores nativos de arquivo por sistema operacional
+│   │   └── json.lua        # Codec JSON usado pela persistência
 │   ├── editor/
 │   │   ├── editor.lua      # Editor visual, objetos, ferramentas e eventos
+│   │   ├── object_geometry.lua
+│   │   │                   # Limites, alças e colisões dos objetos
 │   │   ├── document_manager.lua
 │   │   │                   # Documentos, páginas, persistência e exportação
 │   │   ├── text_edit.lua   # Modelo UTF-8 do texto e estilos por caractere
 │   │   └── text_layout.lua # Quebra de linhas, runs e cache do layout
 │   ├── interface/
 │   │   ├── homepage.lua    # Tela inicial e documentos recentes
-│   │   ├── sidebar.lua     # Barra de ferramentas
-│   │   ├── toolbar.lua     # Arquivo reservado para a interface da barra
-│   │   └── workspace.lua   # Arquivo reservado para o workspace
+│   │   └── sidebar.lua     # Barra de ferramentas
 │   └── tools/
 │       └── draw.lua        # Rabiscos e recorte geométrico da borracha
 ├── templates/              # Arquivos futuros ou modelos do projeto
-└── plugins/                # Espaço reservado para extensões
+├── plugins/                # Espaço reservado para extensões
+├── tests/
+│   └── unit_tests.lua      # Testes unitários de JSON e edição UTF-8
+└── .github/workflows/
+    └── tests.yml           # Validação automática no GitHub
 ```
 
 ## Como os dados são armazenados
@@ -148,6 +153,22 @@ O cache de layout é invalidado pela versão `page.rev`. Toda alteração no con
 ### Trocar a fonte
 
 Coloque uma fonte em [`assets/fonts/`](./assets/fonts/) e atualize `FONT_PATH` em [`src/core/fonts.lua`](./src/core/fonts.lua). Se o arquivo não estiver disponível ou não puder ser carregado, o LÖVE usa uma fonte padrão.
+
+### Executar testes
+
+Os testes unitários não exigem o LÖVE:
+
+```text
+lua5.4 tests/unit_tests.lua
+```
+
+Para validar apenas a sintaxe de todos os arquivos Lua:
+
+```text
+find . -name '*.lua' -print0 | xargs -0 -n1 luac5.4 -p
+```
+
+O workflow em `.github/workflows/tests.yml` executa essas verificações no GitHub.
 
 ### Alterar a janela
 
